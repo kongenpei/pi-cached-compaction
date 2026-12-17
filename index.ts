@@ -3,7 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { calculateCost, contentText, type Api, type AssistantMessage, type Model, type Usage } from "@earendil-works/pi-ai";
-import { convertToLlm, getAgentDir, getLastAssistantUsage, getLatestCompactionEntry, keyHint, type ExtensionAPI, type ExtensionContext, type NormalizedBuildSystemPromptOptions, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { convertToLlm, getAgentDir, getLastAssistantUsage, getLatestCompactionEntry, keyHint, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { cacheState, hasExplicitPromptCache, isKimiOnMoonshot, type CacheState } from "./cache-state.ts";
 import {
@@ -16,7 +16,6 @@ import {
 	summaryPayload,
 	trailingMessages,
 	withKimiLongCache,
-	withoutHiddenDeclarations,
 	withSharedPrefixCache,
 	type CachedPrefix,
 	type Payload,
@@ -95,7 +94,6 @@ function applyRetention(preferLong: boolean, interactive: boolean): void {
 export default function cachedCompaction(pi: ExtensionAPI) {
 	const config = loadConfig();
 
-	let systemPromptOptions: NormalizedBuildSystemPromptOptions | undefined;
 	let pendingTranscript: AgentMessage[] | undefined;
 	let captured: CapturedRequest | undefined;
 	let ticker: ReturnType<typeof setInterval> | undefined;
@@ -213,12 +211,8 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		tick();
 	};
 
-	pi.on("before_agent_start", (event) => {
-		// Pi replaces hiddenTools on this object after all handlers have edited selectedTools.
-		systemPromptOptions = event.systemPromptOptions;
-	});
 	pi.on("context_with_system", (event) => {
-		pendingTranscript = withoutHiddenDeclarations([...event.messages], new Set(systemPromptOptions?.hiddenTools));
+		pendingTranscript = [...event.messages];
 	});
 	pi.on("before_provider_request", (event, ctx) => {
 		const transcript = pendingTranscript;
@@ -344,10 +338,12 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		record.request = requestInfo;
 		const started = Date.now();
 		const sent = [...request.transcript, ...trailing, instruction];
+		// When reusing the captured HTTP payload prefix, only serialize the new trailing turns + summary instruction.
+		const requestMessages = prefix ? [...trailing, instruction] : sent;
 		let response: AssistantMessage;
 		try {
 			response = await ctx.modelRegistry
-				.streamSimple(request.model, { messages: convertToLlm(sent) }, {
+				.streamSimple(request.model, { messages: convertToLlm(requestMessages) }, {
 				reasoning: thinkingLevel === "off" ? undefined : thinkingLevel,
 				maxTokens: Math.min(Math.floor(0.8 * preparation.settings.reserveTokens), request.model.maxTokens > 0 ? request.model.maxTokens : Infinity),
 				sessionId: ctx.sessionManager.getSessionId(),
@@ -356,7 +352,9 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 				...(prefix
 					? {
 						onPayload: (params: unknown) => {
-							const built = summaryPayload(params, prefix, sharedKey, cacheNeutral);
+							const built = summaryPayload(params, prefix, sharedKey, cacheNeutral, {
+								mergeAdjacentUser: request.model.api === "anthropic-messages",
+							});
 							requestInfo.sharedPrefix = built.sharedPrefix;
 							if ("reason" in built) {
 								mismatch = built;

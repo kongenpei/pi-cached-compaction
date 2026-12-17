@@ -3,14 +3,23 @@ import test from "node:test";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, normalizeContext, type Model } from "@earendil-works/pi-ai";
 import { streamSimple } from "@earendil-works/pi-ai/api/anthropic-messages";
+import { streamSimple as streamOpenAiResponses } from "@earendil-works/pi-ai/api/openai-responses";
 import { convertToLlm, type SessionEntry } from "@earendil-works/pi-coding-agent";
-import { checkpointSummary, isPlainObject, keptStart, summaryPayload, trailingMessages, withKimiLongCache, withoutHiddenDeclarations, withSharedPrefixCache, type Payload } from "../cached-request.ts";
+import {
+	checkpointSummary,
+	isPlainObject,
+	keptStart,
+	summaryPayload,
+	trailingMessages,
+	withKimiLongCache,
+	withSharedPrefixCache,
+	type Payload,
+} from "../cached-request.ts";
 
 const user = (text: string, timestamp: number) => ({ role: "user", content: text, timestamp }) as AgentMessage;
 const userBlocks = (text: string, timestamp: number) => ({ role: "user", content: [{ type: "text", text }], timestamp }) as AgentMessage;
 const entry = (id: string, message: AgentMessage) => ({ type: "message", id, parentId: null, timestamp: "", message }) as SessionEntry;
 const none = new Set<string>();
-const reason = (result: ReturnType<typeof summaryPayload>) => ("reason" in result ? result.reason : undefined);
 const declares = (...names: string[]) => names.map((name) => ({ name, description: `${name} tool`, parameters: { type: "object", properties: {} } }));
 
 const anthropicModel: Model<"anthropic-messages"> = {
@@ -27,118 +36,239 @@ const anthropicModel: Model<"anthropic-messages"> = {
 	compat: { supportsMidConvoSystemMessages: true, supportsMidConvoToolChanges: true },
 };
 
+const responsesModel: Model<"openai-responses"> = {
+	id: "group/gemini-neon",
+	name: "Gemini Neon",
+	api: "openai-responses",
+	provider: "magpie",
+	baseUrl: "http://127.0.0.1:9",
+	reasoning: true,
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 1_048_576,
+	maxTokens: 65_536,
+};
+
 async function anthropicPayload(messages: AgentMessage[]): Promise<Payload> {
 	let payload: unknown;
-	const stopBeforeSending = (params: unknown) => {
-		payload = params;
-		throw new Error("stop before sending");
-	};
-	await streamSimple(anthropicModel, normalizeContext({ messages: convertToLlm(messages) }), { apiKey: "test", onPayload: stopBeforeSending }).result();
+	await streamSimple(anthropicModel, normalizeContext({ messages: convertToLlm(messages) }), {
+		apiKey: "test",
+		onPayload: (params: unknown) => {
+			payload = params;
+			throw new Error("stop before sending");
+		},
+	}).result();
 	assert.ok(isPlainObject(payload));
 	return payload;
 }
 
-test("a summary request that only appends turns and moves the cache breakpoint is sent as Pi built it", () => {
+async function responsesPayload(messages: AgentMessage[]): Promise<Payload> {
+	let payload: unknown;
+	await streamOpenAiResponses(responsesModel, normalizeContext({ messages: convertToLlm(messages) }), {
+		apiKey: "test",
+		onPayload: (params: unknown) => {
+			payload = params;
+			throw new Error("stop before sending");
+		},
+	}).result();
+	assert.ok(isPlainObject(payload));
+	return payload;
+}
+
+test("summaryPayload reuses the captured prefix verbatim, updates output limits, and strips trailing effort markers", () => {
 	const captured = {
 		model: "m",
 		system: [{ type: "text", text: "sys", cache_control: { type: "ephemeral" } }],
+		tools: [{ name: "codemode" }],
+		service_tier: "priority",
 		max_tokens: 100,
 		messages: [
 			{ role: "user", content: [{ type: "text", text: "hi", cache_control: { type: "ephemeral" } }] },
 			{ role: "system", content: [], output_config: { effort: "high" } },
 		],
 	};
-	const rebuilt = {
-		...captured,
+	const suffix = {
+		model: "m",
 		max_tokens: 90,
 		messages: [
-			{ role: "user", content: [{ type: "text", text: "hi" }] },
 			{ role: "assistant", content: [{ type: "text", text: "hello" }] },
 			{ role: "user", content: [{ type: "text", text: "summarize", cache_control: { type: "ephemeral" } }] },
 		],
 	};
-	assert.deepEqual(summaryPayload(rebuilt, { payload: captured, key: "messages" }, undefined, none), { payload: rebuilt, sharedPrefix: false });
+	assert.deepEqual(summaryPayload(suffix, { payload: captured, key: "messages" }, undefined, none), {
+		payload: {
+			model: "m",
+			system: captured.system,
+			tools: captured.tools,
+			service_tier: "priority",
+			max_tokens: 90,
+			messages: [
+				captured.messages[0],
+				suffix.messages[0],
+				suffix.messages[1],
+			],
+		},
+		sharedPrefix: false,
+	});
 });
 
-test("a changed message or request field is reported with the text around the change, and nothing is sent", () => {
+test("invalid suffix payloads are rejected without sending", () => {
 	const prefix = { payload: { model: "m", messages: [{ role: "user", content: "hi" }] }, key: "messages" };
-	assert.deepEqual(
-		summaryPayload({ model: "m", messages: [{ role: "user", content: "edited" }, { role: "user", content: "x" }] }, prefix, undefined, none),
-		{ reason: "message 0 differs", captured: '{"role":"user","content":"hi"}', rebuilt: '{"role":"user","content":"edited"}', sharedPrefix: false },
-	);
-	assert.deepEqual(
-		summaryPayload({ model: "other", messages: [...prefix.payload.messages, { role: "user", content: "x" }] }, prefix, undefined, none),
-		{ reason: 'request field "model" differs', captured: '"m"', rebuilt: '"other"', sharedPrefix: false },
-	);
-	assert.deepEqual(summaryPayload("not a payload", prefix, undefined, none), { reason: "the provider payload is not an object", sharedPrefix: false });
+	assert.deepEqual(summaryPayload("not a payload", prefix, undefined, none), {
+		reason: "the provider payload is not an object",
+		sharedPrefix: false,
+	});
+	assert.deepEqual(summaryPayload({ model: "m", messages: [] }, prefix, undefined, none), {
+		reason: 'request has no "messages" array',
+		sharedPrefix: false,
+	});
 });
 
-test("tool declarations Pi left out of the agent's request are left out of the summary request, which otherwise reports a changed \"tools\" field", async () => {
-	const conversation = (head: object, toolChange: object) =>
-		[
-			{ role: "system", content: "You are Pi.", ...head, timestamp: 1 },
-			userBlocks("hi", 2),
-			{ role: "system", content: "", ...toolChange, timestamp: 3 },
-			userBlocks("more", 4),
-			fauxAssistantMessage("ok", { timestamp: 5 }),
-			userBlocks("again", 6),
-		] as AgentMessage[];
-	const sentByPi = conversation({ toolsAdded: declares("read") }, {});
-	const shownToExtensions = conversation(
-		{ toolsAdded: declares("read", "web_search") },
-		{ toolsAdded: declares("fetch_content"), toolsRemoved: declares("web_search") },
-	);
-	const prefix = { payload: await anthropicPayload(sentByPi), key: "messages" };
-	const rebuilt = await anthropicPayload([...shownToExtensions, userBlocks("summarize", 7)]);
-	assert.equal(reason(summaryPayload(rebuilt, prefix, undefined, none)), 'request field "tools" differs');
-
-	const asSent = withoutHiddenDeclarations(shownToExtensions, new Set(["web_search", "fetch_content"]));
-	const summary = await anthropicPayload([...asSent, userBlocks("summarize", 7)]);
-	assert.deepEqual(summaryPayload(summary, prefix, undefined, none), { payload: summary, sharedPrefix: false });
-});
-
-test("a mid-run tool change is replayed once if Pi sent it and never if Pi hid it", async () => {
-	const head: AgentMessage = { role: "system", content: "You are Pi.", toolsAdded: declares("read"), timestamp: 1 };
-	const prompt = userBlocks("go", 2);
-	const change: AgentMessage = { role: "system", content: "", toolsAdded: declares("search"), timestamp: 3 };
-	const reply = fauxAssistantMessage("done", { timestamp: 4 });
+test("reusing captured payload is immune to both hidden tool declarations and forced system prompts", async () => {
+	const forced = "You are Pi.\n\n<cwd>\n/workspace\n</cwd>\n\n<botmux_routing>\nuse botmux send\n</botmux_routing>";
+	const prompt = userBlocks("check status", 2);
+	const reply = fauxAssistantMessage("all good", { timestamp: 4 });
 	const instruction = userBlocks("summarize", 5);
-	const transcript = [head, prompt, change];
-	const trailing = trailingMessages([entry("p", prompt), entry("c", change), entry("r", reply)], transcript);
-	assert.ok("messages" in trailing);
-	const rebuilt = await anthropicPayload([...transcript, ...trailing.messages, instruction]);
-	for (const sent of [[head, prompt], transcript]) {
-		const prefix = { payload: await anthropicPayload(sent), key: "messages" };
-		const expected = await anthropicPayload([...sent, reply, instruction]);
-		assert.deepEqual(summaryPayload(rebuilt, prefix, undefined, none), { payload: expected, sharedPrefix: false });
-	}
-	assert.deepEqual(trailing.messages, [reply]);
+
+	// Captured request sent by Pi after _installHiddenDeclarationsProjection + _installAgentForcedPromptProjection.
+	const sentByPi: AgentMessage[] = [
+		{ role: "system", content: forced, toolsAdded: declares("codemode"), timestamp: 1 } as AgentMessage,
+		prompt,
+	];
+	const captured = await responsesPayload(sentByPi);
+	const suffix = await responsesPayload([reply, instruction]);
+	const built = summaryPayload(suffix, { payload: captured, key: "input" }, undefined, none);
+	assert.ok("payload" in built);
+	// Prefix item 0 (forced developer prompt) and top-level tools are preserved byte-for-byte.
+	assert.deepEqual((built.payload.input as unknown[])[0], (captured.input as unknown[])[0]);
+	assert.deepEqual((built.payload.input as unknown[])[1], (captured.input as unknown[])[1]);
+	assert.deepEqual(built.payload.tools, captured.tools);
+	assert.equal((built.payload.input as unknown[]).length, (captured.input as unknown[]).length + (suffix.input as unknown[]).length);
 });
 
-test("summary-only tool changes cannot introduce declarations outside the checked prefix", () => {
+test("synthetic msg_pi_* ids in suffix are renumbered when they collide with the captured prefix", () => {
+	const captured = {
+		model: "group/gemini-neon",
+		input: [
+			{ role: "developer", content: "sys" },
+			{ role: "user", content: [{ type: "input_text", text: "turn 1" }] },
+			{ type: "message", role: "assistant", content: [{ type: "output_text", text: "r1", annotations: [] }], status: "completed", id: "msg_pi_0" },
+			{ role: "user", content: [{ type: "input_text", text: "turn 2" }] },
+		],
+	};
+	const suffix = {
+		model: "group/gemini-neon",
+		input: [
+			{ type: "message", role: "assistant", content: [{ type: "output_text", text: "r2", annotations: [] }], status: "completed", id: "msg_pi_0" },
+			{ role: "user", content: [{ type: "input_text", text: "summarize" }] },
+		],
+	};
+	const built = summaryPayload(suffix, { payload: captured, key: "input" }, undefined, none);
+	assert.ok("payload" in built);
+	const input = built.payload.input as Array<Record<string, unknown>>;
+	assert.equal(input[2].id, "msg_pi_0");
+	assert.equal(input[4].id, "msg_pi_4");
+	assert.notEqual(input[4].id, input[2].id);
+});
+
+test("summary-only tool changes cannot introduce declarations outside the cached prefix", () => {
 	const prompt = { role: "user", content: "go" };
 	const reply = { role: "assistant", content: "done" };
 	const instruction = { role: "user", content: "summarize" };
 	const prefix = { payload: { messages: [prompt] }, key: "messages" };
 	const text = { type: "text", text: "Keep the notes." };
 	const removal = { type: "tool_removal", tool: { name: "search" } };
-	const rebuilt = { messages: [prompt, { role: "system", content: [text, removal] }, reply, instruction] };
+	const suffix = { messages: [{ role: "system", content: [text, removal] }, reply, instruction] };
 	const expected = { messages: [prompt, { role: "system", content: [text] }, reply, instruction] };
-	assert.deepEqual(summaryPayload(rebuilt, prefix, undefined, none), { payload: expected, sharedPrefix: false });
+	assert.deepEqual(summaryPayload(suffix, prefix, undefined, none), { payload: expected, sharedPrefix: false });
 
 	const input = { payload: { input: [prompt] }, key: "input" };
 	for (const type of ["additional_tools", "tool_search_output"]) {
 		const update = { type, tools: declares("search") };
-		assert.ok("reason" in summaryPayload({ input: [prompt, update, reply, instruction] }, input, undefined, none));
+		assert.ok("reason" in summaryPayload({ input: [update, reply, instruction] }, input, undefined, none));
 	}
 });
 
-test("a tool update at the end of the cached request is not a movable effort marker", () => {
+test("a tool update at the end of the cached request is kept intact and not stripped as effort", () => {
 	const prompt = { role: "user", content: "go" };
 	const visible = { role: "system", content: [{ type: "tool_addition", tool: { name: "read" } }] };
 	const prefix = { payload: { messages: [prompt, visible] }, key: "messages" };
-	const rebuilt = { messages: [prompt, { role: "assistant", content: "done" }, { role: "user", content: "summarize" }] };
-	assert.equal(reason(summaryPayload(rebuilt, prefix, undefined, none)), "message 1 differs");
+	const suffix = { messages: [{ role: "assistant", content: "done" }, { role: "user", content: "summarize" }] };
+	const built = summaryPayload(suffix, prefix, undefined, none);
+	assert.ok("payload" in built);
+	assert.deepEqual(built.payload.messages, [prompt, visible, ...suffix.messages]);
+});
+
+test("anthropic merges adjacent user messages when trailing is empty and respects the 4-breakpoint cap", () => {
+	const captured = {
+		model: "claude",
+		system: [
+			{ type: "text", text: "s1", cache_control: { type: "ephemeral" } },
+			{ type: "text", text: "s2", cache_control: { type: "ephemeral" } },
+		],
+		tools: [{ name: "read", cache_control: { type: "ephemeral" } }],
+		messages: [{ role: "user", content: [{ type: "text", text: "aborted turn", cache_control: { type: "ephemeral" } }] }],
+	};
+	const suffix = {
+		model: "claude",
+		messages: [{ role: "user", content: [{ type: "text", text: "summarize", cache_control: { type: "ephemeral" } }] }],
+	};
+	const built = summaryPayload(suffix, { payload: captured, key: "messages" }, undefined, none, { mergeAdjacentUser: true });
+	assert.ok("payload" in built);
+	const messages = built.payload.messages as Array<{ role: string; content: Array<Record<string, unknown>> }>;
+	assert.equal(messages.length, 1);
+	assert.equal(messages[0].role, "user");
+	assert.equal(messages[0].content.length, 2);
+	// Prefix had 4 breakpoints already; adding suffix's 5th triggers stripping prefix message cache_control so total stays <= 4.
+	assert.equal("cache_control" in messages[0].content[0], false);
+	assert.deepEqual(messages[0].content[1], { type: "text", text: "summarize", cache_control: { type: "ephemeral" } });
+});
+
+test("cache-neutral fields from suffix are overlaid only when explicitly named", () => {
+	const captured = { model: "gpt", tool_choice: "auto", input: [{ role: "user", content: "hi" }] };
+	const suffix = { model: "gpt", tool_choice: "none", input: [{ role: "user", content: "summarize" }] };
+	const toolChoice = new Set(["tool_choice"]);
+	const withoutAllowed = summaryPayload(suffix, { payload: captured, key: "input" }, undefined, none);
+	assert.ok("payload" in withoutAllowed);
+	assert.equal(withoutAllowed.payload.tool_choice, "auto");
+
+	const withAllowed = summaryPayload(suffix, { payload: captured, key: "input" }, undefined, toolChoice);
+	assert.ok("payload" in withAllowed);
+	assert.equal(withAllowed.payload.tool_choice, "none");
+
+	const withEffort = { ...captured, input: [...captured.input, { type: "configuration_update", reasoning: { effort: "high" } }] };
+	const moved = summaryPayload(suffix, { payload: withEffort, key: "input" }, undefined, toolChoice);
+	assert.ok("payload" in moved);
+	assert.deepEqual(moved.payload.input, [...captured.input, ...suffix.input]);
+});
+
+test("sharedPrefix reflects whether the captured payload carries the project cache key", () => {
+	const turn = { role: "user", content: [{ type: "input_text", text: "fix the bug" }] };
+	const summarize = { role: "user", content: [{ type: "input_text", text: "summarize" }] };
+	const developer = { role: "developer", content: [{ type: "input_text", text: "You are Pi.", prompt_cache_breakpoint: { mode: "explicit", ttl: "12h" } }] };
+	const captured = { model: "gpt-6-luna", prompt_cache_key: "pi-project", prompt_cache_options: { ttl: "30m" }, input: [developer, turn] };
+	const suffix = { model: "gpt-6-luna", prompt_cache_key: "session-1", input: [summarize] };
+	const built = summaryPayload(suffix, { payload: captured, key: "input" }, "pi-project", none);
+	assert.deepEqual(built, {
+		payload: { ...captured, input: [developer, turn, summarize] },
+		sharedPrefix: true,
+	});
+	assert.equal(summaryPayload(suffix, { payload: captured, key: "input" }, undefined, none).sharedPrefix, false);
+});
+
+test("anthropic suffix-only serialization appends cleanly onto a real captured anthropic payload", async () => {
+	const head: AgentMessage = { role: "system", content: "You are Pi.", toolsAdded: declares("read"), timestamp: 1 };
+	const prompt = userBlocks("go", 2);
+	const reply = fauxAssistantMessage("done", { timestamp: 4 });
+	const instruction = userBlocks("summarize", 5);
+	const captured = await anthropicPayload([head, prompt]);
+	const suffix = await anthropicPayload([reply, instruction]);
+	const built = summaryPayload(suffix, { payload: captured, key: "messages" }, undefined, none, { mergeAdjacentUser: true });
+	assert.ok("payload" in built);
+	assert.deepEqual(built.payload.system, captured.system);
+	assert.deepEqual(built.payload.tools, captured.tools);
+	const messages = built.payload.messages as Array<{ role: string }>;
+	assert.deepEqual(messages.map((m) => m.role), ["user", "assistant", "user"]);
 });
 
 test("trailing messages are the branch entries after the captured transcript", () => {
@@ -163,32 +293,6 @@ test("extension messages after the captured request are trailing, and one that e
 	assert.deepEqual(result.messages.map((message) => message.role), ["assistant", "custom"]);
 });
 
-test("fields an earlier extension added to the agent's request are sent with the summary request", () => {
-	const captured = { model: "gpt", service_tier: "priority", input: [{ role: "user", content: "hi" }] };
-	const input = [...captured.input, { role: "user", content: "summarize" }];
-	assert.deepEqual(summaryPayload({ model: "gpt", input }, { payload: captured, key: "input" }, undefined, none), {
-		payload: { model: "gpt", service_tier: "priority", input },
-		sharedPrefix: false,
-	});
-});
-
-test("a GPT summary request gets the project's 12-hour prefix before it is compared with the agent's request", () => {
-	const options = { ttl: "30m" };
-	const turn = { role: "user", content: [{ type: "input_text", text: "fix the bug" }] };
-	const summarize = { role: "user", content: [{ type: "input_text", text: "summarize" }] };
-	const developer = { role: "developer", content: [{ type: "input_text", text: "You are Pi.", prompt_cache_breakpoint: { mode: "explicit", ttl: "12h" } }] };
-	const captured = { model: "gpt-6-luna", prompt_cache_key: "pi-project", prompt_cache_options: options, input: [developer, turn] };
-	const rebuilt = { model: "gpt-6-luna", prompt_cache_key: "session-1", prompt_cache_options: options, input: [{ role: "developer", content: "You are Pi." }, turn, summarize] };
-	const prefix = { payload: captured, key: "input" };
-	assert.deepEqual(summaryPayload(rebuilt, prefix, "pi-project", none), {
-		payload: { ...captured, input: [developer, turn, summarize] },
-		sharedPrefix: true,
-	});
-	assert.equal(reason(summaryPayload(rebuilt, prefix, undefined, none)), 'request field "prompt_cache_key" differs');
-	const edited = { ...rebuilt, input: [{ role: "developer", content: "You are Pi, edited." }, turn, summarize] };
-	assert.equal(summaryPayload(edited, prefix, "pi-project", none).sharedPrefix, true);
-});
-
 test("the kept start is the first kept message the request carries, with tool calls quoted and repeats counted from the end", () => {
 	const call = (timestamp: number) =>
 		({ role: "assistant", content: [{ type: "thinking", thinking: "..." }, { type: "toolCall", id: `t${timestamp}`, name: "bash", arguments: { command: "ls" } }], timestamp }) as AgentMessage;
@@ -203,16 +307,6 @@ test("the kept start is the first kept message the request carries, with tool ca
 	assert.deepEqual(keptStart(afterHidden, "b", [hidden, user("next", 5)]), { text: "next", fromEnd: 1, count: 1 });
 	const thinkingOnly = { role: "assistant", content: [{ type: "thinking", thinking: "..." }], timestamp: 3 } as AgentMessage;
 	assert.equal(keptStart([entry("a3", thinkingOnly)], "a3", [thinkingOnly]), undefined);
-});
-
-test("a field the provider keeps out of the cached prefix may differ only when named", () => {
-	const captured = { model: "gpt", tool_choice: "auto", input: [{ role: "user", content: "hi" }] };
-	const rebuilt = { ...captured, tool_choice: "none", input: [...captured.input, { role: "user", content: "summarize" }] };
-	const toolChoice = new Set(["tool_choice"]);
-	assert.equal(reason(summaryPayload(rebuilt, { payload: captured, key: "input" }, undefined, none)), 'request field "tool_choice" differs');
-	assert.deepEqual(summaryPayload(rebuilt, { payload: captured, key: "input" }, undefined, toolChoice), { payload: rebuilt, sharedPrefix: false });
-	const withEffort = { ...captured, input: [...captured.input, { type: "configuration_update", reasoning: { effort: "high" } }] };
-	assert.deepEqual(summaryPayload(rebuilt, { payload: withEffort, key: "input" }, undefined, toolChoice), { payload: rebuilt, sharedPrefix: false });
 });
 
 test("a branch that no longer contains the captured transcript is rejected", () => {

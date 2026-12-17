@@ -14,6 +14,7 @@ import {
 const CONTEXT_FREE_ENTRY_TYPES = new Set(["custom", "label", "session_info", "usage", "thinking_level_change"]);
 const MESSAGE_ARRAY_KEYS = ["messages", "input"] as const;
 const OUTPUT_LIMIT_KEYS = new Set(["max_tokens", "max_output_tokens", "max_completion_tokens"]);
+const ANTHROPIC_MAX_CACHE_BREAKPOINTS = 4;
 const PI_PROMPT_CHARS = 1_200;
 
 export type Payload = Record<string, unknown>;
@@ -21,6 +22,10 @@ export type Payload = Record<string, unknown>;
 export interface CachedPrefix {
 	payload: Payload;
 	key: string;
+}
+
+export interface SummaryPayloadOptions {
+	mergeAdjacentUser?: boolean;
 }
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -65,72 +70,80 @@ export function trailingMessages(entries: SessionEntry[], transcript: AgentMessa
 	return { messages };
 }
 
-// Pi drops the declarations a `prepareLoadout` hook hides from each request, after `context_with_system` has run.
-export function withoutHiddenDeclarations(messages: AgentMessage[], hidden: ReadonlySet<string>): AgentMessage[] {
-	if (hidden.size === 0) return messages;
-	return messages.map((message) => {
-		if (message.role !== "system" || (!message.toolsAdded && !message.toolsRemoved)) return message;
-		const { toolsAdded, toolsRemoved, ...rest } = message;
-		const added = toolsAdded?.filter((tool) => !hidden.has(tool.name)) ?? [];
-		const removed = toolsRemoved?.filter((tool) => !hidden.has(tool.name)) ?? [];
-		return { ...rest, ...(added.length > 0 ? { toolsAdded: added } : {}), ...(removed.length > 0 ? { toolsRemoved: removed } : {}) };
-	});
-}
-
-function canonical(value: unknown): string {
-	// Pi moves the cache breakpoint to the newest message on every request.
-	return JSON.stringify(value, (key, field) => (key === "cache_control" ? undefined : field)) ?? "undefined";
-}
-
 export interface PrefixMismatch {
 	reason: string;
 	captured?: string;
 	rebuilt?: string;
 }
 
-function difference(reason: string, captured: string, rebuilt: string): PrefixMismatch {
-	let at = 0;
-	while (at < captured.length && captured[at] === rebuilt[at]) at++;
-	const from = Math.max(0, at - 40);
-	return { reason, captured: captured.slice(from, at + 160), rebuilt: rebuilt.slice(from, at + 160) };
-}
-
-function verifiedMessages(captured: Payload, rebuilt: Payload, key: string, cacheNeutral: ReadonlySet<string>): unknown[] | PrefixMismatch {
-	for (const field of new Set([...Object.keys(captured), ...Object.keys(rebuilt)])) {
-		if (field === key || OUTPUT_LIMIT_KEYS.has(field) || cacheNeutral.has(field)) continue;
-		const [was, now] = [canonical(captured[field]), canonical(rebuilt[field])];
-		if (was !== now) return difference(`request field "${field}" differs`, was, now);
-	}
-	const before = captured[key] as unknown[];
-	const after = rebuilt[key];
-	if (!Array.isArray(after)) return { reason: `request has no "${key}" array` };
-	let end = before.length;
-	// The active effort trails the cache breakpoint, and the next request moves it after the new turns.
-	while (end > 0 && isTrailingEffort(before[end - 1])) end--;
-	if (after.length <= end) return { reason: "request is shorter than the cached one" };
-	for (let index = 0; index < end; index++) {
-		const [was, now] = [canonical(before[index]), canonical(after[index])];
-		if (was !== now) return difference(`message ${index} differs`, was, now);
-	}
-
-	// Pi can replace the hidden set after a tool call without notifying extensions.
-	const messages = after.slice(0, end);
-	for (const item of after.slice(end)) {
-		if (isPlainObject(item) && Array.isArray(item.tools) && item.tools.length > 0) {
-			return { reason: "the summary adds tool declarations after the cached request" };
-		}
-		if (isPlainObject(item) && item.role === "system" && Array.isArray(item.content) && item.content.length > 0) {
-			const content = item.content.filter((block) => !isPlainObject(block) || (block.type !== "tool_addition" && block.type !== "tool_removal"));
-			if (content.length > 0) messages.push({ ...item, content });
-		} else messages.push(item);
-	}
-	return messages;
-}
-
 function isTrailingEffort(item: unknown): boolean {
 	if (!isPlainObject(item)) return false;
 	if (item.type === "configuration_update") return true;
 	return item.role === "system" && isPlainObject(item.output_config) && "effort" in item.output_config;
+}
+
+function countCacheBreakpoints(value: unknown): number {
+	if (Array.isArray(value)) return value.reduce((sum, item) => sum + countCacheBreakpoints(item), 0);
+	if (!isPlainObject(value)) return 0;
+	let count = "cache_control" in value && value.cache_control !== undefined ? 1 : 0;
+	for (const [key, field] of Object.entries(value)) {
+		if (key !== "cache_control") count += countCacheBreakpoints(field);
+	}
+	return count;
+}
+
+function stripCacheControl(value: unknown): unknown {
+	if (Array.isArray(value)) return value.map(stripCacheControl);
+	if (!isPlainObject(value)) return value;
+	const out: Record<string, unknown> = {};
+	for (const [key, field] of Object.entries(value)) {
+		if (key !== "cache_control") out[key] = stripCacheControl(field);
+	}
+	return out;
+}
+
+function contentBlocks(content: unknown): unknown[] {
+	if (Array.isArray(content)) return content;
+	if (typeof content === "string") return [{ type: "text", text: content }];
+	return [];
+}
+
+function deduplicateSyntheticIds(prefixItems: unknown[], suffixItems: unknown[]): unknown[] {
+	const usedIds = new Set<string>();
+	for (const item of prefixItems) {
+		if (isPlainObject(item) && typeof item.id === "string") usedIds.add(item.id);
+	}
+	let nextIndex = prefixItems.length;
+	return suffixItems.map((item) => {
+		if (!isPlainObject(item) || typeof item.id !== "string" || !item.id.startsWith("msg_pi_") || !usedIds.has(item.id)) {
+			if (isPlainObject(item) && typeof item.id === "string") usedIds.add(item.id);
+			return item;
+		}
+		let candidate = `msg_pi_${nextIndex++}`;
+		while (usedIds.has(candidate)) candidate = `msg_pi_${nextIndex++}`;
+		usedIds.add(candidate);
+		return { ...item, id: candidate };
+	});
+}
+
+function sanitizeSuffix(items: unknown[]): unknown[] | PrefixMismatch {
+	const cleaned: unknown[] = [];
+	for (const item of items) {
+		if (isPlainObject(item) && Array.isArray(item.tools) && item.tools.length > 0) {
+			return { reason: "the summary adds tool declarations after the cached request" };
+		}
+		if (isPlainObject(item) && item.role === "system" && Array.isArray(item.content)) {
+			if (isTrailingEffort(item)) {
+				cleaned.push(item);
+				continue;
+			}
+			const content = item.content.filter((block) => !isPlainObject(block) || (block.type !== "tool_addition" && block.type !== "tool_removal"));
+			if (content.length > 0) cleaned.push({ ...item, content });
+		} else {
+			cleaned.push(item);
+		}
+	}
+	return cleaned;
 }
 
 export function withSharedPrefixCache(payload: Payload, cacheKey: string): Payload {
@@ -148,19 +161,62 @@ export function withKimiLongCache(payload: Payload): Payload {
 }
 
 export function summaryPayload(
-	params: unknown,
+	suffixParams: unknown,
 	prefix: CachedPrefix,
 	sharedKey: string | undefined,
 	cacheNeutral: ReadonlySet<string>,
+	options?: SummaryPayloadOptions,
 ): { sharedPrefix: boolean } & ({ payload: Payload } | PrefixMismatch) {
-	if (!isPlainObject(params)) return { reason: "the provider payload is not an object", sharedPrefix: false };
-	const shared = sharedKey ? withSharedPrefixCache(params, sharedKey) : params;
-	const sharedPrefix = shared !== params;
-	const missing = Object.keys(prefix.payload).filter((field) => !(field in shared));
-	const payload = { ...shared, ...Object.fromEntries(missing.map((field) => [field, prefix.payload[field]])) };
-	const messages = verifiedMessages(prefix.payload, payload, prefix.key, cacheNeutral);
-	if (!Array.isArray(messages)) return { ...messages, sharedPrefix };
-	return { payload: { ...payload, [prefix.key]: messages }, sharedPrefix };
+	const sharedPrefix = Boolean(sharedKey && prefix.payload.prompt_cache_key === sharedKey);
+	if (!isPlainObject(suffixParams)) return { reason: "the provider payload is not an object", sharedPrefix };
+	const rawSuffix = suffixParams[prefix.key];
+	if (!Array.isArray(rawSuffix) || rawSuffix.length === 0) return { reason: `request has no "${prefix.key}" array`, sharedPrefix };
+
+	const sanitized = sanitizeSuffix(rawSuffix);
+	if (!Array.isArray(sanitized)) return { ...sanitized, sharedPrefix };
+
+	const before = prefix.payload[prefix.key];
+	if (!Array.isArray(before)) return { reason: `cached request has no "${prefix.key}" array`, sharedPrefix };
+	let end = before.length;
+	// The active effort trails the cache breakpoint, and the summary request moves it after the new turns.
+	while (end > 0 && isTrailingEffort(before[end - 1])) end--;
+	let prefixItems = before.slice(0, end);
+	let suffixItems = deduplicateSyntheticIds(prefixItems, sanitized);
+
+	const payload: Payload = { ...prefix.payload };
+	for (const field of Object.keys(suffixParams)) {
+		if (OUTPUT_LIMIT_KEYS.has(field) || cacheNeutral.has(field)) payload[field] = suffixParams[field];
+	}
+
+	// Preserve prefixItems byte-for-byte unless adding the suffix breakpoint would exceed Anthropic's 4-breakpoint cap.
+	const nonMessageBreakpoints = Object.entries(payload).reduce(
+		(sum, [key, value]) => (key === prefix.key ? sum : sum + countCacheBreakpoints(value)),
+		0,
+	);
+	if (nonMessageBreakpoints + countCacheBreakpoints(prefixItems) + countCacheBreakpoints(suffixItems) > ANTHROPIC_MAX_CACHE_BREAKPOINTS) {
+		prefixItems = prefixItems.map(stripCacheControl);
+	}
+
+	if (
+		options?.mergeAdjacentUser &&
+		prefixItems.length > 0 &&
+		suffixItems.length > 0 &&
+		isPlainObject(prefixItems[prefixItems.length - 1]) &&
+		isPlainObject(suffixItems[0]) &&
+		prefixItems[prefixItems.length - 1].role === "user" &&
+		suffixItems[0].role === "user"
+	) {
+		const lastPrefix = prefixItems[prefixItems.length - 1] as Record<string, unknown>;
+		const firstSuffix = suffixItems[0] as Record<string, unknown>;
+		prefixItems = [
+			...prefixItems.slice(0, -1),
+			{ ...lastPrefix, content: [...contentBlocks(lastPrefix.content), ...contentBlocks(firstSuffix.content)] },
+		];
+		suffixItems = suffixItems.slice(1);
+	}
+
+	payload[prefix.key] = [...prefixItems, ...suffixItems];
+	return { payload, sharedPrefix };
 }
 
 function messagePreview(message: Message): string | undefined {
